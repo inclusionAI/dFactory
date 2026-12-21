@@ -10,3 +10,5 @@ All notable changes to dFactory will be documented in this file.
 - Add SFT, AR SFT, MTF, EMTF, AR2BD, and ESTF training recipes.
 - Add distributed checkpointing, release qualification, and plugin examples.
 - Replace the VeOmni source submodule with an installed runtime dependency.
+- Add Qwen3 SolDiff continued pretraining, block generation and standalone Hugging Face export.
+- Support auxiliary models with separate optimizers and checkpoints in recipe trainers.
