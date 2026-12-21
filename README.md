@@ -4,182 +4,229 @@
 
 # dFactory
 
-> **Development preview:** the standalone 0.2 development line currently lives
-> on the `develop` branch while the public repository migration is completed.
+dFactory trains discrete diffusion language models with PyTorch FSDP2 and
+VeOmni. Fine-tune LLaDA2 on conversations, continue pretraining on tokenized
+documents, or train a Qwen3 model with SolDiff and generate text from its
+Hugging Face export.
 
-dFactory is an extensible training framework for discrete diffusion language
-models. It provides SFT, autoregressive SFT, multi-stage fine-tuning, and
-continued-pretraining recipes for the LLaDA2 family, plus SolDiff pretraining
-for Qwen3, with PyTorch FSDP2 and VeOmni providing the distributed runtime.
+[Training recipes](#training-recipes) · [LLaDA2 quickstart](#llada2-quickstart) ·
+[SolDiff training and generation](#soldiff-training-and-generation) ·
+[Migration guide](docs/source/start/migration.rst) · [Changelog](CHANGELOG.md)
 
-dFactory owns its model, data, recipe, checkpoint, and configuration semantics.
-VeOmni is an installed dependency, not a source submodule and not part of the
-public extension API.
+> **`develop` is the default branch.** Work on dFactory 0.2 is ongoing.
+> Create feature branches from `develop` and open pull requests against it.
+>
+> **Coming from `main`?** The earlier layout used a VeOmni submodule and
+> `tasks/` scripts. Install the standalone package from the repository root
+> and move your settings to [recipe YAML](docs/source/start/configs.rst).
+> Follow the [migration guide](docs/source/start/migration.rst) to import
+> old weights and start a new run with fresh optimizer and scheduler state.
+
+## Training recipes
+
+Select a YAML file by model and training objective. The input column shows
+the JSONL field expected by each profile.
+
+| Recipe | Model and configuration | Input |
+| --- | --- | --- |
+| [Block diffusion SFT](docs/source/algo/block_diffusion.rst) | [LLaDA2 Mini](configs/recipes/sft/llada2_mini.yaml) · [Mini with sliding-window attention](configs/recipes/sft/llada2_mini_swa.yaml) · [Flash](configs/recipes/sft/llada2_flash.yaml) | `messages` |
+| [Autoregressive SFT](docs/source/algo/ar_sft.rst) | [LLaDA2 Mini](configs/recipes/ar_sft/llada2_mini.yaml) | `messages` |
+| [MTF](docs/source/algo/mtf.rst) | [LLaDA2 Mini](configs/recipes/mtf/llada2_mini.yaml) | `messages` |
+| [EMTF](docs/source/algo/emtf.rst) | [LLaDA2 Mini](configs/recipes/emtf/llada2_mini.yaml) | `messages` |
+| [EMTF random-T2T](docs/source/algo/emtf_random_t2t.rst) | [LLaDA2 Mini](configs/recipes/emtf_random_t2t/llada2_mini.yaml) | `messages` |
+| [AR2BD](docs/source/algo/ar2bd.rst) | [LLaDA2 Mini](configs/recipes/ar2bd/llada2_mini.yaml) | `input_ids` |
+| [ESTF](docs/source/algo/estf.rst) | [LLaDA2 Mini](configs/recipes/estf/llada2_mini.yaml) | `input_ids` |
+| [SolDiff](docs/source/algo/soldiff.rst) | [Qwen3 1.7B](configs/recipes/soldiff/qwen3_1.7b.yaml) · [Qwen3 8B](configs/recipes/soldiff/qwen3_8b.yaml) | `input_ids` |
 
 ## Installation
 
-dFactory supports x86-64 Linux servers with NVIDIA GPUs and CUDA 12.8. It does
-not support macOS, MPS, or CPU training. Python 3.11, 3.12, or 3.13 is required.
-CUDA dependencies, including VeOmni's GPU runtime, are part of the default
-installation rather than an optional execution mode.
+Training requires x86-64 Linux, Python 3.11–3.13, NVIDIA GPUs, CUDA 12.8
+and NCCL. Use at least two GPUs per node with enough aggregate memory for
+the model, gradients and optimizer state. The single-node training examples
+use eight GPUs.
+
+Clone the default branch. Run the remaining commands from the repository root.
 
 ```bash
-git clone --branch develop https://github.com/inclusionAI/dFactory.git
+git clone https://github.com/inclusionAI/dFactory.git
 cd dFactory
+```
 
-# CUDA training and development environment
-uv sync --locked --extra dev
+Install with uv. VeOmni is a package dependency.
+
+```bash
+uv sync --locked
 source .venv/bin/activate
 ```
 
-With pip:
+<details>
+<summary>Alternative installation with pip</summary>
+
+Install Torch first so the FlashAttention build can import it.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-pip install --upgrade pip setuptools wheel packaging ninja
-pip install --index-url https://download.pytorch.org/whl/cu128 \
+python -m pip install --upgrade pip setuptools wheel packaging ninja
+python -m pip install --index-url https://download.pytorch.org/whl/cu128 \
   torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0
-pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
+python -m pip install --extra-index-url https://download.pytorch.org/whl/cu128 \
   --no-build-isolation -e .
 ```
 
-The two-stage pip flow is required because `flash-attn` imports Torch while
-building its CUDA extension. `uv sync` handles that build dependency through
-the repository configuration.
+</details>
 
-The distribution, import package, and command are all named `dfactory`.
+Check the installation and inspect a profile before downloading weights.
 
-## Prepare a run
+```bash
+dfactory recipes list
+dfactory models list
+dfactory datasets list
+dfactory recipes describe sft
+dfactory config validate --config configs/recipes/sft/llada2_mini.yaml
+```
 
-The current SFT path accepts conversation JSONL. Every line is one object:
+Validation checks the configuration and prints the resolved YAML. A valid
+configuration can still contain placeholder paths. Check that the model,
+tokenizer and data files are accessible before starting a job.
+
+## LLaDA2 quickstart
+
+### Prepare the weights
+
+Download the original model and merge its experts for training. Keep the
+original directory for the tokenizer. Run the following blocks in the same
+Bash session.
+
+```bash
+ASSETS="$HOME/dfactory-assets"
+mkdir -p "$ASSETS"
+python scripts/download_hf_model.py \
+  --repo-id inclusionAI/LLaDA2.0-mini-preview \
+  --local-dir "$ASSETS/llada2-mini"
+
+python scripts/moe_convertor.py \
+  --input-path "$ASSETS/llada2-mini" \
+  --output-path "$ASSETS/llada2-mini-merged" \
+  --mode merge
+```
+
+### Prepare conversation data
+
+The SFT profile reads one conversation per JSONL line.
 
 ```json
 {"messages":[{"role":"user","content":"What is 2 + 2?"},{"role":"assistant","content":"4"}]}
 ```
 
-Download LLaDA2 weights and convert the experts to the merged representation
-used by the VeOmni kernels:
+For a first run, the [GSM8K helper](scripts/build_gsm8k_dataset.py) downloads
+the dataset and writes `gsm8k_datasets/gsm8k_train.jsonl` and
+`gsm8k_datasets/gsm8k_test.jsonl`. Skip this step if you have your own JSONL.
 
 ```bash
-python scripts/download_hf_model.py \
-  --repo-id inclusionAI/LLaDA2.0-mini-preview \
-  --local-dir /path/to/original-model
-
-python scripts/moe_convertor.py \
-  --input-path /path/to/original-model \
-  --output-path /path/to/merged-model \
-  --mode merge
+python scripts/build_gsm8k_dataset.py
 ```
 
-Copy `configs/recipes/sft/llada2_mini.yaml` and set:
+### Launch SFT
 
-- `model.weights_path` to the merged model;
-- `model.tokenizer_path` to the original model/tokenizer;
-- `data.path` to the training JSONL;
-- `distributed.dp` to the number of data-parallel processes.
-
-For LLaDA2 Flash, start from
-`configs/recipes/sft/llada2_flash.yaml` and use a validated topology with
-enough aggregate GPU memory for model, gradients, and optimizer state.
-
-Validate the complete configuration before launching:
+Use the training split below or replace `data.path` with your own file.
 
 ```bash
-dfactory config validate --config configs/recipes/sft/llada2_mini.yaml
-```
-
-## Train
-
-For normal single-node multi-GPU development, use the repository launcher. It
-uses every visible GPU by default, validates the resolved config once, and then
-starts `torchrun --standalone`:
-
-```bash
-bash scripts/train_single_node.sh \
+NPROC_PER_NODE=8 bash scripts/train_single_node.sh \
   configs/recipes/sft/llada2_mini.yaml \
-  --set model.weights_path=/models/llada2-mini-merged \
-  --set model.tokenizer_path=/models/llada2-mini-original \
-  --set data.path=/datasets/train.jsonl \
-  --set run.output_dir=/outputs/sft-run \
-  --set optimization.global_batch_size=8
+  --set model.weights_path="$ASSETS/llada2-mini-merged" \
+  --set model.tokenizer_path="$ASSETS/llada2-mini" \
+  --set data.path=gsm8k_datasets/gsm8k_train.jsonl \
+  --set run.output_dir=outputs/llada2-mini-sft
 ```
 
-Set `CUDA_VISIBLE_DEVICES` to select GPUs or `NPROC_PER_NODE` to override the
-auto-detected process count. `NPROC_PER_NODE` must be at least two, and the
-launcher always sets `distributed.dp` to the resulting local world size. Pass
-any other config change as an additional `--set PATH=VALUE` argument.
+## SolDiff training and generation
 
-The same launcher directly supports every checked-in training profile:
+Start with Qwen3 weights matching the selected profile. Skip the LLaDA2
+expert conversion. Supply unpadded token IDs from the matching tokenizer,
+one document per JSONL line.
 
-| Training target | Config |
-|---|---|
-| LLaDA2 Mini SFT | `configs/recipes/sft/llada2_mini.yaml` |
-| LLaDA2 Mini SFT + SWA | `configs/recipes/sft/llada2_mini_swa.yaml` |
-| LLaDA2 Flash SFT | `configs/recipes/sft/llada2_flash.yaml` |
-| AR SFT | `configs/recipes/ar_sft/llada2_mini.yaml` |
-| MTF | `configs/recipes/mtf/llada2_mini.yaml` |
-| EMTF | `configs/recipes/emtf/llada2_mini.yaml` |
-| EMTF random-T2T | `configs/recipes/emtf_random_t2t/llada2_mini.yaml` |
-| AR2BD continued pretraining | `configs/recipes/ar2bd/llada2_mini.yaml` |
-| ESTF continued pretraining | `configs/recipes/estf/llada2_mini.yaml` |
-| [SolDiff](docs/source/algo/soldiff.rst) 1.7B continued pretraining | `configs/recipes/soldiff/qwen3_1.7b.yaml` |
-| [SolDiff](docs/source/algo/soldiff.rst) 8B continued pretraining | `configs/recipes/soldiff/qwen3_8b.yaml` |
+```json
+{"input_ids":[100,200,151645]}
+```
 
-To resume, use the same command with
-`--set checkpoint.resume_from=/path/to/checkpoints/global_step_N`.
+The loader concatenates documents and drops the last incomplete row.
+Provide enough data for full 4,096-token rows and the configured batch.
+Keep `data.format=token_records` and `data.packing=false`.
 
-For multiple nodes, launch at least two processes per node and run the same
-command on every node with its own `NODE_RANK`:
+Replace the two input paths below. Enable Hugging Face export explicitly
+to generate text after training.
+
+```bash
+NPROC_PER_NODE=8 bash scripts/train_single_node.sh \
+  configs/recipes/soldiff/qwen3_1.7b.yaml \
+  --set model.weights_path=/path/to/qwen3-1.7b \
+  --set data.path=/path/to/token-documents.jsonl \
+  --set run.output_dir=outputs/soldiff \
+  --set checkpoint.save_hf_weights=true
+```
+
+Replace `N` with the final optimizer step. For an existing SolDiff export
+with a trained prior head, point `--model-path` directly to that directory.
+
+```bash
+python scripts/soldiff/generate.py \
+  --model-path outputs/soldiff/checkpoints/global_step_N/hf_ckpt \
+  --prompt "The capital of France is" \
+  --max-new-tokens 64
+```
+
+The [SolDiff guide](docs/source/algo/soldiff.rst) covers published models,
+the 8B profile, decoding strategies and standalone Transformers generation.
+
+## Distributed training and checkpoints
+
+The [single-node launcher](scripts/train_single_node.sh) sets `distributed.dp`,
+validates the resolved configuration and starts `torchrun --standalone`.
+Omit `NPROC_PER_NODE` to use every visible GPU. Use `CUDA_VISIBLE_DEVICES`
+to select devices. For each profile, `optimization.global_batch_size` must
+be divisible by `optimization.micro_batch_size × distributed.dp`.
+
+For [multi-node training](docs/source/advanced/distributed.rst), set
+`distributed.dp` to the total process count across all nodes. Use shared
+paths for weights, tokenizer, training data and output.
+
+<details>
+<summary>Multi-node LLaDA2 Mini SFT with torchrun</summary>
+
+Copy the [SFT profile](configs/recipes/sft/llada2_mini.yaml) to shared storage,
+replace the input and output paths, and set `CONFIG` to the edited file.
+Set `NNODES`, `NPROC_PER_NODE`, `MASTER_ADDR` and `MASTER_PORT` on all nodes.
+Run this command once per node with a distinct `NODE_RANK` starting at zero.
 
 ```bash
 WORLD_SIZE=$((NNODES * NPROC_PER_NODE))
 torchrun --nnodes="$NNODES" --node-rank="$NODE_RANK" \
   --nproc-per-node="$NPROC_PER_NODE" \
   --master-addr="$MASTER_ADDR" --master-port="$MASTER_PORT" \
-  -m dfactory train \
-  --config configs/recipes/sft/llada2_mini.yaml \
+  -m dfactory train --config "$CONFIG" \
   --set distributed.dp="$WORLD_SIZE" \
   --set optimization.global_batch_size="$WORLD_SIZE"
 ```
 
-Resolved configuration is written to `run.output_dir/resolved.yaml`.
-Distributed checkpoints are written below `run.output_dir/checkpoints`; every
-`global_step_N` directory also contains its resolved configuration and
-model/tokenizer assets. Set `checkpoint.resume_from` to that directory to
-resume its model, optimizer, scheduler, RNG, and dataloader progress.
+</details>
 
-## Architecture
+Each run writes `resolved.yaml` under `run.output_dir`. To resume, append
+`--set checkpoint.resume_from=/path/to/checkpoints/global_step_N` to your
+launch command. Keep the entire step directory, including model assets and
+any auxiliary model state. The `hf_ckpt` export is for inference and lacks
+the optimizer, scheduler and data-loader state needed to resume training.
 
-```text
-src/dfactory/
-  api.py                         stable Python API
-  cli.py                         dfactory command
-  config/                        strict, dFactory-owned configuration
-  recipes/                       self-contained recipe config, data, trainer
-  trainers/                      shared trainer lifecycle and context
-  components/block_diffusion/    shared Block Diffusion primitives
-  data/                          sources, transforms, packing, collators
-  models/                        dFactory-owned model providers
-  runtime/veomni/                sole VeOmni integration boundary
-```
+## Architecture and extensions
 
-`dfactory.trainers.BaseTrainer` owns the complete training lifecycle: runtime,
-model and data construction, gradient accumulation, optimization, checkpoint
-resume/save, metrics, and model export. Concrete trainers such as
-`recipes/sft/trainer.py` and `recipes/emtf/trainer.py` implement only their
-algorithm-specific `training_step`. Each recipe directory owns its
-configuration, validation, data preparation, trainer, and the `RecipeSpec`
-that ties them together.
+The [architecture guide](docs/source/architecture.rst) describes how dFactory
+separates training logic from the VeOmni runtime. A [recipe](docs/source/extend/recipes.rst)
+defines its configuration, validation, data preparation and trainer.
+`BaseTrainer` manages distributed execution, optimization, checkpoints and
+exports. Recipes such as SolDiff can also register auxiliary models.
 
-The Block Diffusion package is also intentionally narrow. It contains reusable
-layout, attention, noise, and objective primitives; complete diffusion training
-logic belongs to a recipe.
-
-## Extend dFactory
-
-Recipes, dataset sources, and model providers are discovered through Python
-entry points:
+Use the [Python API](docs/source/extend/api.rst) or register a plugin
+through Python entry points.
 
 ```toml
 [project.entry-points."dfactory.recipes"]
@@ -192,36 +239,26 @@ my_source = "my_package.data:dataset_spec"
 my_model = "my_package.model:model_spec"
 ```
 
-An extension owns its implementation and declares a compatible dFactory
-version. Its `RecipeSpec` owns run validation and dataset construction, and
-selects a `BaseTrainer` subclass. The shared lifecycle never assumes SFT
-parameters such as `block_size`. An extension does not need to modify the
-central CLI or registry.
+See the [plugin guide](docs/source/extend/plugins.rst) and the
+[installable examples](examples/plugins) for all three interfaces.
 
-Runnable packaging examples for all three extension points live under
-[`examples/plugins`](examples/plugins). After installation they appear in
-`dfactory recipes list`, `dfactory datasets list`, and `dfactory models list`.
+## Contributing
 
-## Development and validation
-
-Run development checks on the same x86-64 Linux CUDA 12.8 server class used by
-the project. A macOS, MPS, CPU-only, single-process, or single-GPU environment
-is not a supported development or qualification target.
+Start from an up-to-date `develop` branch and open your pull request against
+`develop`. Run these checks on a supported multi-GPU CUDA host.
 
 ```bash
-uv run ruff format src tests
-uv run ruff check src tests
-uv run pytest tests/components/block_diffusion/test_attention.py -v
-uv run pytest tests/recipes/sft/test_trainer.py -v
+uv sync --locked --extra dev --extra docs
+uv run ruff format --check .
+uv run ruff check .
+uv run pytest -q
+uv run sphinx-build -W --keep-going -b html docs/source docs/_build/html
 uv build
 ```
 
-Unit checks do not qualify a release. Training validation requires both Linux
-CUDA multi-GPU and multi-node release gates documented in the release guide.
-
-See the [documentation](docs/source/index.rst) for configuration and extension
-details, including the migration guide and installable plugin examples.
+For release qualification, follow the [release checklist](docs/source/contributing/releasing.rst)
+for clean wheel installation, single-node and multi-node training, and checkpoint recovery.
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+[Apache License 2.0](LICENSE)
