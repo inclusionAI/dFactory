@@ -65,6 +65,34 @@ def validate_p_head_resume_config(resolved_config: dict[str, Any], *, checkpoint
         )
 
 
+def _has_embedded_head(directory: Path, head: torch.nn.Module) -> bool:
+    """Match the HF loader's preference for a complete embedded head."""
+    from safetensors import safe_open
+
+    for filename in ("model.safetensors", "diffusion_pytorch_model.safetensors", "pytorch_model.bin"):
+        weights = directory / filename
+        index = directory / f"{filename}.index.json"
+        if weights.is_file():
+            if weights.suffix == ".safetensors":
+                with safe_open(weights, framework="pt", device="cpu") as reader:
+                    keys = reader.keys()
+            else:
+                keys = torch.load(weights, weights_only=True, map_location="meta").keys()
+        elif index.is_file():
+            keys = json.loads(index.read_text(encoding="utf-8"))["weight_map"].keys()
+        else:
+            continue
+        embedded = {
+            key.removeprefix("model.").removeprefix("p_head.")
+            for key in keys
+            if key.startswith(("p_head.", "model.p_head."))
+        }
+        if embedded and embedded != set(head.state_dict()):
+            raise ValueError("Incomplete or unexpected embedded p_head weights")
+        return bool(embedded)
+    return False
+
+
 def load_p_head_weights(model: Any, *, model_path: str) -> None:
     """Restore an optional separate head after main model materialization."""
     if not model_path:
@@ -76,6 +104,8 @@ def load_p_head_weights(model: Any, *, model_path: str) -> None:
     from torch.distributed.tensor import DTensor, distribute_tensor
 
     head = get_p_head(model)
+    if _has_embedded_head(path.parent, head):
+        return
     parameter = next(head.parameters())
     if parameter.device.type == "meta":
         raise RuntimeError("p head weights must be loaded after the main model is materialized")

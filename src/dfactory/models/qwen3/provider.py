@@ -83,7 +83,7 @@ class Qwen3Provider:
             export_soldiff_code(target, exported_config)
         else:
             (target / f"{loader_module}.py").write_text(
-                'from dfactory.models.qwen3 import Qwen3ForBDLM, Qwen3Model\n\n'
+                "from dfactory.models.qwen3 import Qwen3ForBDLM, Qwen3Model\n\n"
                 '__all__ = ["Qwen3ForBDLM", "Qwen3Model"]\n',
                 encoding="utf-8",
             )

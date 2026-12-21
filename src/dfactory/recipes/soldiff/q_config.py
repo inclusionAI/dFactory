@@ -62,6 +62,13 @@ def load_q_config(path: str | Path) -> dict[str, Any]:
     if "hidden_size" in config and int(config["hidden_size"]) != int(base_config["hidden_size"]):
         raise ValueError("q hidden_size does not match base_config.hidden_size")
     base_config = dict(base_config)
+    # Qwen3Config adds rope_type in place for legacy files. Compare the
+    # same canonical representation for the input file and the saved copy.
+    scaling = base_config.get("rope_scaling")
+    if isinstance(scaling, dict) and "type" in scaling:
+        scaling = dict(scaling)
+        scaling["rope_type"] = scaling.pop("type")
+        base_config["rope_scaling"] = scaling
     base_config["num_hidden_layers"] = layers
     if isinstance(base_config.get("layer_types"), list):
         base_config["layer_types"] = base_config["layer_types"][:layers]

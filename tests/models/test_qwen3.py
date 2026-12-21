@@ -225,7 +225,9 @@ def test_main_checkpoint_round_trip_restores_native_config_bd_class_and_p_head(t
     assert restored.lm_head.weight is restored.model.embed_tokens.weight
 
 
-def test_training_hf_loader_restores_embedded_head_without_resetting_it(tmp_path):
+@pytest.mark.parametrize("legacy,sidecar", [(False, False), (True, False), (False, True), (True, True)])
+def test_training_hf_loader_restores_embedded_head_without_resetting_it(tmp_path, legacy, sidecar):
+    from safetensors.torch import load_file, save_file
     from veomni.models.module_utils import load_model_weights
 
     model = Qwen3ForBDLM(tiny_config())
@@ -235,12 +237,18 @@ def test_training_hf_loader_restores_embedded_head_without_resetting_it(tmp_path
     provider.save_weights(model, Tokenizer(), model.state_dict(), tmp_path)
 
     restored = provider.build_model(ModelConfig(config_path=str(tmp_path), attention="eager"))
+    if legacy:
+        path = tmp_path / "model.safetensors"
+        renamed = {("model." + k if k.startswith("p_head.") else k): v for k, v in load_file(path).items()}
+        save_file(renamed, path)
+    if sidecar:
+        save_file({k: torch.zeros_like(v) for k, v in expected.items()}, tmp_path / "p_head.safetensors")
     head_id = id(restored.p_head)
     prepare_p_head(restored)
     assert id(restored.p_head) == head_id
     assert next(restored.p_head.parameters()).is_meta
     load_model_weights(restored, str(tmp_path), init_device="cpu")
-    load_p_head_weights(restored, model_path=str(tmp_path))  # No standalone sidecar.
+    load_p_head_weights(restored, model_path=str(tmp_path))
     materialized_head_id = id(restored.p_head)
     prepare_p_head(restored)
     assert id(restored.p_head) == materialized_head_id
@@ -560,3 +568,27 @@ def test_separate_p_head_weights_preserve_local_fsdp2_shards(tmp_path, rank, pre
         timeout=60,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_legacy_q_rope_scaling_matches_restored_config(tmp_path):
+    base = tiny_config().to_dict()
+    base["rope_scaling"] = {"type": "linear", "factor": 2.0}
+    path = q_config_file(tmp_path, base_config=base)
+    fresh = load_q_config(path)
+    base["rope_scaling"]["rope_type"] = "linear"
+    saved = load_q_config(q_config_file(tmp_path, base_config=base))
+    assert fresh == saved
+    assert fresh["base_config"]["rope_scaling"] == {"rope_type": "linear", "factor": 2.0}
+
+
+@pytest.mark.parametrize("mask", [2, 9, -1, 64])
+def test_soldiff_checks_native_and_tokenizer_eos_and_mask_range(mask):
+    from dfactory.config import RunConfig
+    from dfactory.recipes.soldiff.config import SolDiffConfig
+    from dfactory.recipes.soldiff.trainer import SolDiffTrainer
+
+    trainer = SolDiffTrainer(
+        run_config=RunConfig(), recipe_config=SolDiffConfig(q_config_path="unused.json"), data_factory=lambda **_: None
+    )
+    with pytest.raises(ValueError, match="model.mask_token_id"):
+        trainer.prepare_main_model(Qwen3ForBDLM(tiny_config(mask_token_id=mask)), Tokenizer())

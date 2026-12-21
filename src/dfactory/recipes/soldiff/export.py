@@ -168,9 +168,10 @@ def export_soldiff_code(target: Path, config: dict) -> None:
     for filename in ("heads_soldiff.py", "hf_soldiff.py"):
         (target / filename).unlink(missing_ok=True)
     defaults = asdict(SolDiffGenerationConfig())
+    defaults.update(config.get("soldiff_generation_config") or {})
     if config.get("mask_token_id") is not None:
         defaults["mask_token_id"] = config["mask_token_id"]
-    config.setdefault("soldiff_generation_config", defaults)
+    config["soldiff_generation_config"] = defaults
     (target / "p_head_config.json").write_text(
         json.dumps(config["p_head_config"], indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

@@ -138,6 +138,9 @@ def validate_run(*, recipe_config: SolDiffConfig, run_config: RunConfig) -> None
     from dfactory.recipes.soldiff.q_config import load_q_config
 
     load_q_config(recipe_config.q_config_path)
+    mask = run_config.model.mask_token_id
+    if mask is not None and mask == run_config.model.eos_token_id:
+        raise ValueError("model.mask_token_id must differ from model.eos_token_id")
     if recipe_config.p_head_config_path and not Path(recipe_config.p_head_config_path).is_file():
         raise ValueError("recipe.params.p_head_config_path must identify an existing JSON file")
 

@@ -112,7 +112,7 @@ def load_soldiff_model(
         torch_dtype=torch_dtype,
         attn_implementation=attn_implementation,
         output_loading_info=True,
-        key_mapping={r"^model\.p_head\.": "p_head."},
+        key_mapping=Qwen3ForBDLM._checkpoint_conversion_mapping,
     )
     missing = list(loading_info["missing_keys"])
     head_missing = [name for name in missing if name.startswith("p_head.")]
@@ -133,7 +133,11 @@ def load_soldiff_model(
 
 
 def _predict_tokens(logits: torch.Tensor, config: SolDiffGenerationConfig) -> tuple[torch.Tensor, torch.Tensor]:
+    # The mask marks unfinished slots. Exclude it before filtering and scoring.
     logits = logits.float()
+    if config.mask_token_id < logits.shape[-1]:
+        logits = logits.clone()
+        logits[..., config.mask_token_id] = -torch.inf
     if config.temperature > 0 and config.temperature != 1:
         logits = logits / config.temperature
     if config.top_k:
@@ -254,7 +258,8 @@ def generate_soldiff(
     """
     from dfactory.models.qwen3.heads import get_p_head
 
-    config = config or SolDiffGenerationConfig()
+    if config is None:
+        config = SolDiffGenerationConfig(**(getattr(model.config, "soldiff_generation_config", None) or {}))
     config.validate()
     if input_ids.ndim != 2 or input_ids.shape[0] != 1 or input_ids.dtype != torch.long:
         raise ValueError("input_ids must be an unpadded torch.long tensor shaped [1, prompt_length]")
@@ -273,7 +278,7 @@ def generate_soldiff(
     tokens = torch.full((1, total_length), config.mask_token_id, dtype=torch.long, device=input_ids.device)
     tokens[:, :prompt_length] = input_ids
     prefill_length = (prompt_length // block) * block
-    steps = min(config.steps_per_block, config.max_new_tokens)
+    steps = min(config.steps_per_block, block)
     schedule = [block // steps + (index < block % steps) for index in range(steps)]
     prefix_cache = None
     if config.use_cache and prefill_length:
@@ -327,6 +332,8 @@ def generate_soldiff(
                 if eos is not None and (tokens[0, prompt_length : prompt_length + eos] != config.mask_token_id).all():
                     return tokens[:, : prompt_length + eos + 1]
 
+        if (block_tokens == config.mask_token_id).any().item():
+            raise RuntimeError("SolDiff decoding left mask tokens in the completed block")
         if _first_eos(tokens[0, prompt_length : min(end, target_length)], config.eos_ids) is not None:
             break
         if config.use_cache and end < total_length:

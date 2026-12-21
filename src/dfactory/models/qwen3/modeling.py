@@ -48,9 +48,8 @@ if is_torch_flex_attn_available():
 
 
 if is_liger_kernel_available():
-    from liger_kernel.transformers.rms_norm import LigerRMSNorm
+    from liger_kernel.transformers.functional import liger_rms_norm, liger_swiglu
     from liger_kernel.transformers.rope import liger_rotary_pos_emb
-    from liger_kernel.transformers.swiglu import LigerSwiGLUMLP
 
 
 logger = get_logger(__name__)
@@ -723,6 +722,8 @@ class KwargsForCausalLM(FlashAttentionKwargs): ...
 
 
 class Qwen3ForBDLM(Qwen3PreTrainedModel, GenerationMixin):
+    # VeOmni also uses this mapping during rank-zero checkpoint loading.
+    _checkpoint_conversion_mapping = {r"^model\.p_head\.": "p_head."}
     _tied_weights_keys = ["lm_head.weight"]
     _tp_plan = {"lm_head": "colwise_rep"}
     _pp_plan = {"lm_head": (["hidden_states"], ["logits"])}
@@ -840,10 +841,28 @@ class Qwen3ForBDLM(Qwen3PreTrainedModel, GenerationMixin):
 
 
 if is_liger_kernel_available():
-    apply_rotary_pos_emb = liger_rotary_pos_emb
-    Qwen3RMSNorm = LigerRMSNorm
-    Qwen3MLP = LigerSwiGLUMLP
-    logger.info_rank0("Apply liger kernel to Qwen3.")
+    # Keep CPU inference and checkpoint validation on the native PyTorch path.
+    _native_rotary_pos_emb = apply_rotary_pos_emb
+
+    def _device_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
+        rotary = liger_rotary_pos_emb if q.is_cuda else _native_rotary_pos_emb
+        return rotary(q, k, cos, sin, position_ids, unsqueeze_dim)
+
+    class _DeviceRMSNorm(Qwen3RMSNorm):
+        def forward(self, hidden_states):
+            if hidden_states.is_cuda:
+                return liger_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+            return super().forward(hidden_states)
+
+    class _DeviceMLP(Qwen3MLP):
+        def forward(self, x):
+            if x.is_cuda and self.config.hidden_act in ("silu", "swish"):
+                return self.down_proj(liger_swiglu(self.gate_proj(x), self.up_proj(x)))
+            return super().forward(x)
+
+    apply_rotary_pos_emb = _device_rotary_pos_emb
+    Qwen3RMSNorm = _DeviceRMSNorm
+    Qwen3MLP = _DeviceMLP
 
 ModelClass = Qwen3ForBDLM
 

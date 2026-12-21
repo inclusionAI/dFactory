@@ -43,7 +43,7 @@ def tiny_model(attention="eager"):
         num_hidden_layers=2,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        head_dim=16,
         max_position_embeddings=128,
         attention_dropout=0.0,
         tie_word_embeddings=False,
@@ -201,6 +201,20 @@ class ToyModel(torch.nn.Module):
             past_key_values = past_key_values or ToyCache()
             past_key_values.layers[0].keys = torch.cat((past_key_values.layers[0].keys, input_ids), dim=1)
         return SimpleNamespace(logits=logits, hidden_states=(hidden,), past_key_values=past_key_values)
+
+
+@pytest.mark.parametrize("strategy", ["prior_static", "prior_confidence_dynamic"])
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_mask_is_not_a_completion_even_when_it_has_the_highest_logit(strategy, use_cache):
+    config = generation_config(strategy=strategy, use_cache=use_cache, top_k=1, top_p=0.5)
+    model = ToyModel(predictions={pos: config.mask_token_id for pos in range(8)})
+    result = generate_soldiff(model, torch.tensor([[3]]), config)
+    assert result.shape == (1, 8)
+    assert not (result == config.mask_token_id).any()
+    logits = torch.tensor([[[1.0, 3.0, 2.0]]])
+    tokens, confidence = _predict_tokens(logits, replace(config, mask_token_id=1))
+    assert tokens.item() == 2 and confidence.item() == 1.0
+    assert logits[0, 0, 1].item() == 3.0
 
 
 @pytest.mark.parametrize("prompt_length", [0, 1, 3, 4, 5, 8])
@@ -446,10 +460,20 @@ def test_export_preserves_model_math_and_decoding_source(tmp_path):
         (model / "modeling.py", tmp_path / "modeling_soldiff.py", {"Qwen3Model", "Qwen3ForBDLM"}),
         (recipe / "generation.py", tmp_path / "generation_soldiff.py", {"_head_config", "load_soldiff_model"}),
         (model / "heads.py", tmp_path / "modeling_soldiff.py", {"get_p_head"}),
-        (model / "heads.py", tmp_path / "generation_soldiff.py", {
-            "qwen_style_rms_norm", "QwenStyleRMSNorm", "TokenScoreMLP", "PWarmupHeadConfig",
-            "_first_parameter_device", "_get_decoder", "build_p_head_config", "attach_p_head",
-        }),
+        (
+            model / "heads.py",
+            tmp_path / "generation_soldiff.py",
+            {
+                "qwen_style_rms_norm",
+                "QwenStyleRMSNorm",
+                "TokenScoreMLP",
+                "PWarmupHeadConfig",
+                "_first_parameter_device",
+                "_get_decoder",
+                "build_p_head_config",
+                "attach_p_head",
+            },
+        ),
         (recipe / "hf.py", tmp_path / "modeling_soldiff.py", {"SolDiffGenerationMixin"}),
         (recipe / "hf.py", tmp_path / "generation_soldiff.py", {"causallm_loss_function"}),
     ):
@@ -461,7 +485,8 @@ def test_export_preserves_model_math_and_decoding_source(tmp_path):
                 continue
             if node.name == "generate_soldiff":
                 node.body = [
-                    child for child in node.body
+                    child
+                    for child in node.body
                     if not (isinstance(child, ast.ImportFrom) and child.module == "dfactory.models.qwen3.heads")
                 ]
             assert ast.dump(node) == ast.dump(definitions[node.name]), node.name
@@ -651,6 +676,13 @@ def test_cli_generates_and_saves_shared_settings(
         model.model.embed_tokens.weight.fill_(0.1)
         model.lm_head.weight.zero_()
         model.lm_head.weight[5].fill_(1.0)
+    model.config.soldiff_generation_config = {
+        "mask_token_id": 31,
+        "block_length": 4,
+        "steps_per_block": 4,
+        "eos_token_id": [2],
+        "strategy": "prior_static",
+    }
     model.save_pretrained(tmp_path)
     tokenizer = Tokenizer(WordLevel({f"t{i}": i for i in range(32)}, unk_token="t0"))
     tokenizer.pre_tokenizer = Whitespace()
@@ -695,17 +727,11 @@ def test_cli_generates_and_saves_shared_settings(
             "float32",
             "--attention",
             "eager",
-            "--mask-token-id",
-            "31",
             "--eos-token-id",
             "2",
             "3",
             "--max-new-tokens",
             "5",
-            "--block-length",
-            "4",
-            "--steps-per-block",
-            "4",
             "--strategy",
             strategy,
             "--prior-temperature",
@@ -717,6 +743,8 @@ def test_cli_generates_and_saves_shared_settings(
     assert record["text"] == "t5 t5 t5 t5 t5"
     assert record["completion_ids"] == [5] * 5
     assert record["generation_config"]["prior_temperature"] == 0.5
+    assert record["generation_config"]["mask_token_id"] == 31
+    assert record["generation_config"]["block_length"] == record["generation_config"]["steps_per_block"] == 4
     assert record["generation_config"]["strategy"] == strategy
     assert record["generation_config"]["eos_token_id"] == [2, 3]
     assert record["chat_template"] is chat_template
@@ -737,3 +765,21 @@ def test_cli_generates_and_saves_shared_settings(
     assert generation_inputs[0].tolist() == [prompt_ids]
     assert "t5 t5 t5 t5 t5" in capsys.readouterr().out
     assert cli.decode_completion(fast, torch.tensor([5, 6, 7, 2]), ["t7", "t6"]) == "t5"
+
+
+@pytest.mark.parametrize("use_cache", [False, True])
+def test_short_completion_keeps_full_block_schedule(use_cache):
+    model = ToyModel()
+    config = generation_config(use_cache=use_cache, max_new_tokens=1)
+    generate_soldiff(model, torch.tensor([[3]]), config)
+    assert [int((ids == 31).sum()) for ids, _, _, denoise in model.calls if denoise] == [3, 2, 1]
+
+
+def test_cli_preserves_decoded_text_without_reencoding(generation_cli):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"?": 0, "a": 1, "b": 2}, unk_token="?")), unk_token="?"
+    )
+    assert generation_cli.decode_completion(tokenizer, torch.tensor([1, 2]), []) == "a b"

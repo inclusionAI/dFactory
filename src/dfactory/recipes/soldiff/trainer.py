@@ -84,7 +84,26 @@ class SolDiffTrainer(BaseTrainer):
     def prepare_main_model(self, model: Any, tokenizer: Any) -> Any:
         from .artifacts import prepare_p_head, validate_p_head_resume_config
 
-        del tokenizer
+        # Keep the model's native EOS and the recipe's document delimiter distinct.
+        defaults = dict(getattr(model.config, "soldiff_generation_config", None) or {})
+        defaults["block_length"] = self.recipe_config.block_size
+        defaults["steps_per_block"] = self.recipe_config.block_size
+        eos = getattr(model.config, "eos_token_id", None)
+        eos_ids = list(eos) if isinstance(eos, (list, tuple)) else ([] if eos is None else [eos])
+        delimiter = self.run_config.model.eos_token_id
+        if delimiter is None:
+            delimiter = getattr(tokenizer, "eos_token_id", None)
+        if delimiter is not None:
+            eos_ids.append(delimiter)
+        mask = getattr(model.config, "mask_token_id", None)
+        if mask is not None:
+            if type(mask) is not int or not 0 <= mask < model.config.vocab_size:
+                raise ValueError("model.mask_token_id must be within the model vocabulary")
+            if mask in eos_ids:
+                raise ValueError("model.mask_token_id must differ from all EOS IDs")
+        if eos_ids:
+            defaults["eos_token_id"] = list(dict.fromkeys(eos_ids))
+        model.config.soldiff_generation_config = defaults
         resolved = prepare_p_head(
             model,
             model_path=self.run_config.model.weights_path,
@@ -98,6 +117,32 @@ class SolDiffTrainer(BaseTrainer):
         from .q_model import build_q_model
 
         del model, tokenizer
+        if self.run_config.checkpoint.resume_from:
+            from .q_config import load_q_config
+
+            assets = Path(self.run_config.checkpoint.resume_from) / "model_assets" / "q_model"
+            saved = load_q_config(assets / "q_config.json")
+            current = load_q_config(self.recipe_config.q_config_path)
+            # DCP cannot detect changes to non-tensor settings such as normalization epsilon.
+            keys = ("encoder_num_layers", "q_head_type", "q_score_bias", "rms_eps")
+            changed = [key for key in keys if saved[key] != current[key]]
+            # Compare behavior, ignoring loader and serialization metadata.
+            for field in (
+                "rms_norm_eps",
+                "rope_theta",
+                "rope_scaling",
+                "hidden_act",
+                "attention_dropout",
+                "num_attention_heads",
+                "num_key_value_heads",
+                "head_dim",
+                "layer_types",
+                "sliding_window",
+            ):
+                if saved["base_config"].get(field) != current["base_config"].get(field):
+                    changed.append(f"base_config.{field}")
+            if changed:
+                raise ValueError(f"SolDiff q configuration differs from the resumed checkpoint: {', '.join(changed)}")
         return {
             "q": build_q_model(
                 self.recipe_config.q_config_path,

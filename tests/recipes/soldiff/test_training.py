@@ -468,6 +468,11 @@ def test_full_lifecycle_preserves_data_rng_main_p_q_and_resume_across_epochs(mon
     )
     train(resumed, "resumed")
     actual_next_rng = torch.rand(3)
+    exported = tmp_path / "resumed/checkpoints/global_step_5/hf_ckpt/config.json"
+    settings = json.loads(exported.read_text(encoding="utf-8"))["soldiff_generation_config"]
+    assert settings["block_length"] == settings["steps_per_block"] == 4
+    assert settings["eos_token_id"] == [14]
+    assert settings["mask_token_id"] == 15
     assert not (tmp_path / "resumed/metrics.jsonl").exists()
 
     for actual, expected in zip(seen["interrupted"] + seen["resumed"], seen["continuous"], strict=True):
@@ -479,6 +484,12 @@ def test_full_lifecycle_preserves_data_rng_main_p_q_and_resume_across_epochs(mon
         for name in expected:
             torch.testing.assert_close(actual[name], expected[name], rtol=0, atol=0, msg=name)
     torch.testing.assert_close(actual_next_rng, expected_next_rng, rtol=0, atol=0)
+
+    changed_q = json.loads(q_config.read_text(encoding="utf-8"))
+    changed_q["rms_eps"] = 1e-3
+    q_config.write_text(json.dumps(changed_q), encoding="utf-8")
+    with pytest.raises(ValueError, match="q configuration differs.*rms_eps"):
+        train(resumed, "resumed")
 
 
 def _logging_trainer(output_dir, *, block_size=32, diagnostics_every_steps=100):

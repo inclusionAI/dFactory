@@ -107,6 +107,11 @@ The example enables ``checkpoint.save_hf_weights`` (disabled in the YAML) to
 export the final model for generation at
 ``run.output_dir/checkpoints/global_step_N/hf_ckpt``.
 
+Keep the p head and q architecture settings unchanged when resuming.
+Copy the entire checkpoint directory, including ``model_assets`` and
+``auxiliary/q/global_step_N``. The HF export alone lacks the optimizer
+and random state needed to resume training.
+
 Generation
 ----------
 
@@ -127,7 +132,8 @@ VeOmni. q is not needed for generation.
    tokenizer = AutoTokenizer.from_pretrained(path)
    inputs = tokenizer("Explain how a rainbow forms.", return_tensors="pt").to(model.device)
    output = model.generate(
-       **inputs, strategy="prior_static", max_new_tokens=256,
+       input_ids=inputs.input_ids, attention_mask=inputs.get("attention_mask"),
+       strategy="prior_static", max_new_tokens=256,
        block_length=32, steps_per_block=32, use_cache=True,
        eos_token_id=[151643, 151645],
    )
@@ -163,6 +169,11 @@ For parallel decoding, replace the strategy argument with
 For an SFT checkpoint, add ``--chat-template --no-enable-thinking`` and
 replace ``--no-eos-early-stop`` with ``--eos-early-stop``. Increase
 ``--max-new-tokens`` as needed, for example to ``8192``.
+For checkpoints exported by this recipe, the CLI reads the saved generation
+settings, including the training block length, mask ID and EOS IDs. Explicit
+CLI flags override the saved settings. The table below gives the defaults
+for the bundled Qwen3 profiles.
+
 Use the tokenizer saved with that checkpoint, or provide
 ``--tokenizer-path /path/to/tokenizer``.
 
