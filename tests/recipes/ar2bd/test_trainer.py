@@ -56,10 +56,6 @@ class RecordingStepContext:
         return loss
 
 
-def _batched(example: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    return {name: value.unsqueeze(0) for name, value in example.items()}
-
-
 def _trainer(config: AR2BDConfig, *, special_tokens: dict[str, int]) -> AR2BDTrainer:
     trainer = AR2BDTrainer(
         run_config=RunConfig(),
@@ -142,7 +138,9 @@ def test_ar2bd_samples_runtime_noise_and_isolates_packed_documents() -> None:
         special_tokens={"mask_token_id": 31, "pad_token_id": 0},
     )
 
-    metrics = trainer.training_step(_batched(recipe_data.dataset[0]), context)
+    assert recipe_data.collate_fn is not None
+    batch = recipe_data.collate_fn([recipe_data.dataset[0]])
+    metrics = trainer.training_step(batch, context)
 
     assert context.model_inputs["input_ids"].tolist() == [[31, 31, 31, 0, 1, 2, 3, 0, 31, 31, 31, 0, 4, 5, 6, 0]]
     attention = context.model_inputs["attention_mask"]
@@ -225,7 +223,9 @@ def test_ar2bd_shifted_objective_does_not_cross_packed_document_boundaries() -> 
         special_tokens={"mask_token_id": 31, "pad_token_id": 0},
     )
 
-    metrics = trainer.training_step(_batched(recipe_data.dataset[0]), context)
+    assert recipe_data.collate_fn is not None
+    batch = recipe_data.collate_fn([recipe_data.dataset[0]])
+    metrics = trainer.training_step(batch, context)
 
     assert metrics.values["loss_tokens"] == 4
     assert not model.logits.grad[0, 7].any()

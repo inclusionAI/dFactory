@@ -56,9 +56,10 @@ from dfactory.runtime.veomni.ops import (
     is_liger_kernel_available,
 )
 
-if is_liger_kernel_available():
+_LIGER_AVAILABLE = is_liger_kernel_available()
+if _LIGER_AVAILABLE:
     from liger_kernel.ops.swiglu import LigerSiLUMulFunction
-    from liger_kernel.transformers.rms_norm import LigerRMSNorm
+    from liger_kernel.transformers.functional import liger_rms_norm
     from liger_kernel.transformers.rope import liger_rotary_pos_emb
 
 # This makes `_prepare_4d_causal_attention_mask` a leaf function in the FX graph.
@@ -97,6 +98,9 @@ class LLaDA2MoeRMSNorm(nn.Module):
         self.variance_epsilon = eps
 
     def forward(self, hidden_states):
+        if _LIGER_AVAILABLE and hidden_states.is_cuda:
+            return liger_rms_norm(hidden_states, self.weight, self.variance_epsilon)
+
         input_dtype = hidden_states.dtype
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
@@ -178,8 +182,11 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids, unsqueeze_dim=1):
     k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
 
     # Apply rotary embeddings on the first half or full tensor
-    q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
-    k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
+    if _LIGER_AVAILABLE and q.is_cuda:
+        q_embed, k_embed = liger_rotary_pos_emb(q_rot, k_rot, cos, sin)
+    else:
+        q_embed = (q_rot * cos) + (rotate_half(q_rot) * sin)
+        k_embed = (k_rot * cos) + (rotate_half(k_rot) * sin)
 
     # Concatenate back to full shape
     q_embed = torch.cat([q_embed, q_pass], dim=-1)
@@ -200,7 +207,7 @@ class LLaDA2MoeMLP(nn.Module):
         self.act_fn = ACT2FN[config.hidden_act]
 
     def forward(self, x):
-        if is_liger_kernel_available():
+        if _LIGER_AVAILABLE and x.is_cuda:
             return self.down_proj(LigerSiLUMulFunction.apply(self.gate_proj(x), self.up_proj(x)))
         else:
             return self.down_proj(self.act_fn(self.gate_proj(x)) * self.up_proj(x))
@@ -1550,29 +1557,6 @@ class LLaDA2MoeModelLM(LLaDA2MoePreTrainedModel, GenerationMixin):
         else:
             first_mask_position = gen_length
         return generated_answer[:, input_ids.shape[1] : input_ids.shape[1] + first_mask_position + 1]
-
-
-# Copied from transformers.models.llama.modeling_llama.apply_rotary_pos_emb
-def apply_rotary_pos_emb_llada2_moe(q, k, cos, sin, position_ids, unsqueeze_dim=1):
-    cos = cos.unsqueeze(unsqueeze_dim)
-    sin = sin.unsqueeze(unsqueeze_dim)
-
-    rotary_dim = cos.shape[-1]
-    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
-    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
-
-    q_embed_rot, k_embed_rot = liger_rotary_pos_emb(q_rot, k_rot, cos, sin)
-
-    q_embed = torch.cat([q_embed_rot, q_pass], dim=-1)
-    k_embed = torch.cat([k_embed_rot, k_pass], dim=-1)
-
-    return q_embed, k_embed
-
-
-if is_liger_kernel_available():
-    apply_rotary_pos_emb = apply_rotary_pos_emb_llada2_moe
-    LLaDA2MoeRMSNorm = LigerRMSNorm
-    logger.info("Apply liger kernel to LLaDA2Moe")
 
 
 ModelClass = LLaDA2MoeModelLM

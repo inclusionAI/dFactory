@@ -6,7 +6,6 @@ import dfactory
 
 
 def test_public_api_is_importable() -> None:
-    assert dfactory.__version__ == "0.1.0"
     assert callable(dfactory.train)
     assert dfactory.AttentionSpec.__module__ == "dfactory.data.batch"
     assert dfactory.DatasetSpec.__module__ == "dfactory.data.spec"
@@ -30,11 +29,12 @@ def test_public_api_is_importable() -> None:
     }
 
 
-def test_project_name_is_dfactory() -> None:
+def test_project_metadata_matches_public_api() -> None:
     pyproject = Path(__file__).parents[1] / "pyproject.toml"
     metadata = tomllib.loads(pyproject.read_text(encoding="utf-8"))
 
     assert metadata["project"]["name"] == "dfactory"
+    assert dfactory.__version__ == metadata["project"]["version"]
     assert metadata["project"]["license-files"] == ["LICENSE", "LEGAL.md"]
 
 
